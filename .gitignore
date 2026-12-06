@@ -1,1 +1,10 @@
-.agents/ 
+.agents/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+data/
+*.log
+.DS_Store
+Thumbs.db

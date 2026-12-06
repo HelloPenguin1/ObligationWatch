@@ -1,0 +1,308 @@
+# ObligationWatch — Phase-by-Phase Build Plan
+
+**Target timeline:** ≤2 weeks part-time (~24–30 hours total, ~2 hrs/day)  
+**Budget constraint:** \$0/mo target — new Azure Free Account (12-month free Postgres `B1ms` + Blob Storage + ACA free grant) + Groq free-tier inference + Resend free tier  
+**Environment baseline:** Windows, Python 3.12 (`uv` + `pyproject.toml` already initialized), Docker installed locally (`az` CLI & new Azure Free Account to be set up in Phase 6)
+
+---
+
+## 0. Architecture & Key Upfront Decisions
+
+Every component in this plan exists to directly close one of the four primary portfolio gaps (PostgreSQL engineering, genuine autonomous loop, external state-changing actions, bidirectional MCP) plus Azure deployment.
+
+| Decision | Recommended Choice | Defensible Rationale |
+| --- | --- | --- |
+| **Package & Env Manager** | `uv` + `pyproject.toml` (Python 3.12) | Already initialized in the repo; fast deterministic lockfiles (`uv.lock`) and trivial Docker builds via `ghcr.io/astral-sh/uv`. |
+| **Local Cloud Parity** | Docker Compose (`postgres:16` + `azurite`) | Lets Phases 1–5 run 100% locally against real PostgreSQL and the real `azure-storage-blob` SDK (via Azurite) with zero cloud cost or latency. Phase 6 is a config swap, not a rewrite. |
+| **Database Layer** | `psycopg` (v3) + SQLAlchemy Core/ORM + Alembic | Gives full control over real PostgreSQL features (generated columns, partial indexes, `CHECK` constraints, `JSONB`, advisory/idempotency queries) with versioned migrations instead of ad-hoc scripts. |
+| **Extraction & Agent LLM** | **Groq free-tier API** (`openai/gpt-oss-20b` for bulk extraction; `openai/gpt-oss-120b` for agent planning/replanning) | \$0 inference via Groq's OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`). Uses the lighter 20B model for high-volume extraction and reserves 120B for smaller-volume autonomous planning/replanning, with polite backoff/checkpointing for free-tier RPM/TPM limits. |
+| **Agent Orchestration** | LangGraph (`StateGraph`) | Explicitly models cyclic `plan → act → observe → replan` transitions, conditional routing, retry budgets, and stopping criteria as first-class graph edges rather than a linear chain. |
+| **External MCP Target** | **Email via Resend MCP** (`onboarding@resend.dev` → personal inbox) | Pick **one** external integration per scope constraints. Uses a single static `RESEND_API_KEY` (same 30-second setup as Groq; zero OAuth tokens, zero custom domain needed, 3,000 free emails/mo) for clean inbox demos and headless Azure cron reliability. |
+| **Azure Compute** | **Azure Container Apps Job (Scheduled)** + **GHCR (`ghcr.io`)** | ACA has a **permanent** monthly free grant (180k vCPU-s/mo; a daily 2-min job uses <2%). Packaging Python + custom MCP + external MCP inside one container avoids Azure Functions subprocess/packaging quirks. Hosting the image on `ghcr.io` avoids Azure Container Registry's \$5/mo Basic tier. |
+| **Review Interface** | Minimal CLI (`uv run ow review`) | Zero extra hosting cost, <2 hours to build, reads/writes Postgres directly to approve queued actions (triggering external MCP send), reject drafts, and inspect `agent_decisions` audit trails. |
+
+### Target Project Layout
+
+```text
+ObligationWatch/
+├── alembic/                     # Versioned PostgreSQL migrations
+├── data/                        # Gitignored local cache of CUAD/EDGAR/Common Paper files
+├── docker/
+│   ├── docker-compose.yml       # Local Postgres 16 + Azurite blob emulator
+│   └── Dockerfile               # Container image for ACA Scheduled Job
+├── evals/
+│   ├── golden_set/              # CUAD-derived extraction ground truth + 30 agent scenarios
+│   ├── run_extraction_eval.py   # Layer 1 eval (precision/recall/date & notice accuracy)
+│   ├── run_agent_eval.py        # Layer 2 eval (FP/FN escalation, idempotency, budget)
+│   └── reports/                 # Committed JSON + Markdown eval results
+├── src/obligationwatch/
+│   ├── config.py                # Pydantic settings (DB, Blob, LLM, budgets, MCP)
+│   ├── db/                      # Models, SQL queries, repository layer
+│   ├── ingestion/               # CUAD/EDGAR loaders, Blob uploader, clause extractor
+│   ├── mcp_server/              # Custom MCP server (4 tools)
+│   ├── mcp_clients/             # MCP stdio client wrappers (custom + external Email MCP)
+│   ├── agent/                   # LangGraph state, nodes, policy/thresholds, runner
+│   └── cli.py                   # `ow` CLI (ingest, run-agent, review, audit)
+├── tests/                       # Unit + integration tests (DB constraints, MCP, loop)
+├── pyproject.toml
+└── alembic.ini
+```
+
+### Target PostgreSQL Schema (Strictly 5 Tables)
+
+1. **`parties`** — `id`, `name`, `normalized_name` (`UNIQUE`), `contact_email`, `party_type`, `created_at`
+2. **`contracts`** — `id`, `title`, `contract_type` (`CHECK` in `nda`, `msa`, `lease`, `license`, `supply`), `source_dataset` (`cuad`, `edgar`, `common_paper`), `source_ref`, `blob_uri`, `counterparty_id` (`FK → parties.id`), `effective_date`, `expiration_date`, `raw_text_hash` (`UNIQUE` for idempotent ingest), `status`, `ingested_at`
+3. **`obligations`** — `id`, `contract_id` (`FK → contracts.id`), `responsible_party_id` (`FK → parties.id`), `obligation_type` (`CHECK` in `expiration`, `auto_renewal`, `renewal_notice`, `termination_for_convenience`, `compliance_milestone`), `summary`, `source_clause`, `trigger_date` (`DATE`, nullable when indeterminate), `notice_window_days` (`INT`, nullable, `CHECK >= 0`), `action_deadline` (`DATE GENERATED ALWAYS AS (trigger_date - COALESCE(notice_window_days, 0)) STORED`), `extraction_confidence` (`NUMERIC(4,3) CHECK BETWEEN 0 AND 1`), `status` (`active`, `notified`, `pending_approval`, `escalated`, `resolved`, `deferred`), `last_checked_at`, `created_at`, `updated_at`
+4. **`obligation_history`** — `id`, `obligation_id` (`FK → obligations.id`), `previous_status`, `new_status`, `changed_by` (`ingestion`, `agent`, `human`), `change_reason`, `metadata` (`JSONB`), `changed_at`
+5. **`agent_decisions`** — `id`, `run_id` (`UUID`), `obligation_id` (`FK → obligations.id`), `step_number` (`INT`), `decision_type` (`verify_clause`, `draft_notification`, `send_notification`, `escalate_human`, `defer`, `no_op`), `confidence_score` (`NUMERIC(4,3)`), `rationale`, `tool_name`, `tool_args` (`JSONB`), `tool_result` (`JSONB`), `action_status` (`executed`, `pending_approval`, `approved`, `rejected`, `failed`), `reviewed_by`, `reviewed_at`, `created_at`
+
+**Key relational indexes:**
+- Partial composite index on `obligations (action_deadline, status) WHERE status IN ('active', 'escalated')` for daily urgency scans.
+- Composite index on `agent_decisions (obligation_id, created_at DESC)` for cooldown/deduplication queries.
+- Index on `agent_decisions (run_id, step_number)` for full run audit replay.
+
+---
+
+## Phase 1: Repository Foundation, PostgreSQL Schema & Local Infra
+
+**Timebox:** Days 1–2 (~3–4 hours)  
+**Goal:** Stand up a reproducible local Postgres 16 + Azurite environment, apply the 5-table relational schema via Alembic, and verify core SQL queries and constraints before writing any LLM code.
+
+### Concrete Tasks
+1. **Configure Python project & hygiene:** Update `pyproject.toml` with core dependencies (`psycopg[binary]`, `sqlalchemy`, `alembic`, `pydantic-settings`, `typer`, `rich`, `pytest`), update `.gitignore` (`.env`, `data/`, `.venv/`, `__pycache__/`), and add `.env.example`.
+2. **Local Docker infrastructure:** Create `docker/docker-compose.yml` running `postgres:16-alpine` (with healthcheck and named volume) and `mcr.microsoft.com/azure-storage/azurite` (Blob service on port 10000).
+3. **Schema & migrations:** Define the 5 tables in `src/obligationwatch/db/models.py`, initialize Alembic, and create the initial migration including `CHECK` constraints, `UNIQUE` constraints, the `action_deadline` generated stored column, and partial indexes.
+4. **Repository SQL queries:** Implement typed data-access queries in `src/obligationwatch/db/queries.py` that directly drive agent logic:
+   - `get_upcoming_obligations(as_of_date, horizon_days, cooldown_days)` — joins `obligations`, `contracts`, `parties`, filters by `action_deadline <= as_of_date + horizon_days` (plus active obligations with `trigger_date IS NULL` that need human verification), and excludes obligations notified/escalated within `cooldown_days`.
+   - `record_status_transition(...)` — atomically updates `obligations.status` and inserts into `obligation_history`.
+   - `log_agent_decision(...)` and `get_run_audit_trail(run_id)`.
+5. **Seed & verify:** Write a pytest integration suite (`tests/test_db_schema.py`) testing FK integrity, generated `action_deadline` arithmetic (including `NULL` `notice_window_days` and `NULL` `trigger_date`), `CHECK` constraint rejections, idempotent contract hashing, and cooldown filtering.
+
+### Implementation Decisions & Common Failure Points
+- **Decision — Keep `parties` normalized instead of denormalized strings on `contracts`:** Normalizing party names (`LOWER(TRIM(...))`) makes counterparty-level queries genuine relational engineering and lets you attach a test `contact_email` per counterparty cleanly.
+- **Failure Point — Generated column immutability:** In Postgres, `trigger_date - COALESCE(notice_window_days, 0)` is immutable (valid for `GENERATED ALWAYS ... STORED`), whereas `trigger_date - INTERVAL '1 day' * notice_window_days` can fail immutability checks or return `TIMESTAMP`. Always use `DATE - INTEGER`.
+- **Failure Point — Drift between local and cloud schemas:** Never create tables via `Base.metadata.create_all()` in production; run `alembic upgrade head` from Day 1 so Phase 6 Azure DB setup is a single command.
+
+### Done When
+- `docker compose -f docker/docker-compose.yml up -d` starts healthy Postgres + Azurite.
+- `uv run alembic upgrade head` cleanly applies all 5 tables and indexes to an empty database.
+- `uv run pytest tests/test_db_schema.py` passes 100%, verifying `action_deadline` computation, FK/CHECK enforcement, and cooldown-aware upcoming-obligation SQL queries.
+
+---
+
+## Phase 2: Corpus Acquisition, Blob Storage & Structured Extraction Pipeline
+
+**Timebox:** Days 3–5 (~5–6 hours)  
+**Goal:** Ingest 100–150 real contracts into Blob Storage + PostgreSQL across 5 representative contract types, extract structured obligations with confidence scores, and preserve a clean 30–50 contract CUAD golden set.
+
+### Concrete Tasks
+1. **Corpus acquisition scripts (`src/obligationwatch/ingestion/datasets.py`):**
+   - Download CUAD (`CUAD_v1.json` + contract text/PDFs) from Hugging Face / GitHub and filter to **100–120 contracts** spanning 5 types (`nda`, `msa`, `lease`, `license`, `supply`).
+   - Reserve **30–50 stratified CUAD contracts** as the golden evaluation split (`evals/golden_set/cuad_golden_manifest.json`) — keep this manifest fixed before tuning extraction prompts to avoid overfitting.
+   - Fetch **20–25 recent SEC EDGAR Exhibit 10 filings (2024–2026)** via the SEC EDGAR submissions API (with compliant `User-Agent` header) + **5–10 Common Paper templates** populated with live 2026–2027 dates so the live scheduled Azure agent has real active-window obligations without mutating CUAD ground truth.
+2. **Blob Storage uploader (`src/obligationwatch/ingestion/blob_store.py`):**
+   - Use `azure-storage-blob` SDK to upload raw contract files to container `contracts/` (targeting Azurite locally, Azure Blob Storage in Phase 6) and store `blob_uri` + SHA-256 `raw_text_hash` in `contracts`.
+3. **Cost-controlled two-stage extractor (`src/obligationwatch/ingestion/extractor.py`):**
+   - **Stage A (Deterministic section slicer):** Extract preamble/first ~2,500 chars (parties, title, effective date) + windowed snippets (±800 chars) around keyword hits (`term`, `expire`, `expiration`, `renew`, `auto-renew`, `notice`, `terminate`, `termination`, `convenience`, `days prior`, `anniversary`). Fall back to chunking if a contract is short (<12k chars).
+   - **Stage B (Structured LLM extraction):** Call LLM with a strict Pydantic schema (`ExtractedContractObligations`) returning `counterparty_name`, `effective_date`, `expiration_date`, and a list of obligations (`obligation_type`, `summary`, `source_clause`, `trigger_date`, `notice_window_days`, `extraction_confidence`, `date_reasoning`).
+4. **Idempotent DB loader + CLI command:** Implement `uv run ow ingest --source cuad|edgar|common_paper --limit N` that skips already-ingested `raw_text_hash` values, upserts `parties`, inserts `contracts` + `obligations`, and writes an initial `obligation_history` row (`changed_by='ingestion'`).
+
+### Implementation Decisions & Common Failure Points
+- **Decision — Never overwrite CUAD historical dates in the DB:** CUAD contracts mostly expire between 2000 and 2022. Keep CUAD dates 100% truthful for honest extraction evals; use `--as-of-date` replay in evals and recent EDGAR + Common Paper contracts for live current-date scanning.
+- **Failure Point — Relative dates in legal clauses:** Clauses frequently say *"three (3) years from the Effective Date"* or *"60 days prior to the end of the Initial Term"* without writing a calendar date. Pass the preamble's `effective_date` into Stage B so the model can resolve derivable dates, and explicitly instruct it to return `trigger_date = null` + lower `extraction_confidence` when the date cannot be resolved (which becomes a realistic escalation test case in Phase 4!).
+- **Failure Point — Groq free-tier rate limits (RPM / TPM / TPD) & long SEC filings:** Do not send full 80-page filings to Groq. Stage A slicing keeps prompts compact, and Stage B must include exponential backoff on HTTP 429 plus per-contract DB commits (idempotent checkpointing via `raw_text_hash`) so a 100–150 contract ingest can pause/resume across rate-limit windows cleanly. Test with `--limit 5` first to verify structured JSON adherence on `openai/gpt-oss-20b`.
+- **Failure Point — SEC EDGAR rate limiting / HTML noise:** Strip HTML tags cleanly (`beautifulsoup4`), respect SEC's ≤10 req/sec limit, and set a valid `User-Agent: ObligationWatch contact@example.com` header or EDGAR will return HTTP 403.
+
+### Timeline Risk & Cut Lever
+- **Risk:** SEC EDGAR HTML parsing and contract-type classification can easily eat 3–4 unplanned hours.
+- **Pre-approved cut:** If EDGAR ingestion slips past 2 hours, cap EDGAR at 15 hand-picked Exhibit 10 URLs (hardcoded manifest of recent 2024–2026 filings) instead of building a general EDGAR crawler.
+
+### Done When
+- 100–150 contracts (CUAD + EDGAR + Common Paper) are stored in Azurite Blob Storage and indexed in Postgres (`contracts`, `parties`, `obligations`, `obligation_history`).
+- Re-running `uv run ow ingest` is a clean no-op (idempotent on `raw_text_hash`).
+- Spot-check of 10 extracted contracts confirms valid verbatim `source_clause` quotes, sensible `extraction_confidence` calibration, and reliable structured output from Groq `openai/gpt-oss-20b` at \$0 spend.
+
+---
+
+## Phase 3: Bidirectional MCP — Custom Server + External Integration
+
+**Timebox:** Days 6–7 (~4–5 hours)  
+**Goal:** Build and verify the custom ObligationWatch MCP server (4 tools backed by Postgres/Blob) and integrate one consumed external MCP server (Email via Resend MCP) through a clean MCP client layer.
+
+### Concrete Tasks
+1. **Custom ObligationWatch MCP Server (`src/obligationwatch/mcp_server/server.py`):**
+   - Build with the official Python `mcp` SDK (`FastMCP`), exposing **exactly 4 tools**:
+     1. `query_upcoming_obligations(as_of_date: str | None, days_ahead: int = 30, status: str | None = None)` — queries Postgres for actionable obligations with contract/party metadata.
+     2. `get_obligation_context(obligation_id: int)` — fetches full obligation details, `obligation_history`, recent `agent_decisions`, and the surrounding source clause window from Blob Storage (used by the agent during replanning to verify ambiguous extractions).
+     3. `stage_notification(obligation_id: int, run_id: str, recipient: str, subject: str, body: str, confidence: float, rationale: str, requires_approval: bool)` — writes a `draft_notification` row to `agent_decisions` (`pending_approval` or `approved`) and updates `obligations.status` + `obligation_history`.
+     4. `escalate_to_human(obligation_id: int, run_id: str, reason: str, severity: str, confidence: float)` — transitions obligation to `escalated`, records `obligation_history`, and logs `escalate_human` in `agent_decisions`.
+   - Enforce Pydantic input validation and return structured JSON strings with explicit `ok` / `error` envelopes so the agent's `observe` node can react deterministically to tool failures.
+2. **External MCP Server Integration (`src/obligationwatch/mcp_clients/email_mcp.py`):**
+   - Configure the external Email MCP server (e.g. `resend/mcp-send-email` over stdio, or a pinned sandboxed email MCP package) targeting a personal test email / Resend sandbox address.
+   - Implement a reusable Python async MCP client manager (`src/obligationwatch/mcp_clients/client.py`) using `mcp.client.stdio` that connects to **both** the custom ObligationWatch MCP server and the external Email MCP server via standard MCP tool discovery (`list_tools` / `call_tool`).
+   - Add a `DRY_RUN_EXTERNAL_MCP=true` / mock transport toggle for automated evaluation and fault-injection testing.
+3. **Verification & inspection:**
+   - Smoke-test the custom MCP server using MCP Inspector (`npx @modelcontextprotocol/inspector`) or an automated `mcp.client.stdio` integration test (`tests/test_mcp_roundtrip.py`).
+   - Send 1 real sandbox test email via the consumed external Email MCP server and confirm the returned external provider message ID is captured cleanly.
+
+### Implementation Decisions & Common Failure Points
+- **Decision — Have the agent call its own custom MCP server over MCP (plus external MCP):** Calling both servers through the same MCP client layer proves real protocol interoperability rather than just writing unused MCP boilerplate alongside direct Python function calls.
+- **Failure Point — Logging to `stdout` breaks stdio MCP transport:** Any `print()` or default `logging` call to `stdout` inside `mcp_server/server.py` corrupts JSON-RPC framing. Route all server logs strictly to `stderr`.
+- **Failure Point — External MCP packaging inside Docker (Phase 6):** If the external Email MCP server runs via Node (`npx`), install Node LTS + pre-install the exact pinned npm package inside the Phase 6 Dockerfile (never rely on runtime `npx` downloads in a scheduled Azure job).
+
+### Timeline Risk & Cut Lever
+- **Risk:** External MCP server version mismatch or Windows stdio subprocess quirks (`asyncio` event loop policy on Windows).
+- **Pre-approved cut:** If a Node-based Resend MCP server hits Windows stdio issues, switch to a pure-Python external MCP server (or pin `uvx`/Python MCP email server) within the same 1-file `email_mcp.py` adapter. Never drop the external MCP requirement itself—it closes a core resume gap.
+
+### Done When
+- Custom MCP server exposes its 4 tools and passes `tests/test_mcp_roundtrip.py` (discover tools → query obligations → get context → stage notification → escalate, verifying DB rows).
+- External Email MCP client successfully discovers and invokes the send-email tool against the sandbox/test inbox and returns a provider delivery ID.
+
+---
+
+## Phase 4: Autonomous LangGraph Agent Loop & Minimal Review CLI
+
+**Timebox:** Days 8–10 (~5–6 hours)  
+**Goal:** Build the genuinely autonomous `scan → plan → act → observe → replan` LangGraph state machine with explicit confidence policies, hard stopping criteria, full Postgres audit logging, and a minimal CLI to approve/reject gated actions.
+
+### Concrete Tasks
+1. **Define explicit agent state & policy (`src/obligationwatch/agent/state.py`, `policy.py`):**
+   - State tracks: `run_id`, `as_of_date`, `candidate_obligations`, `current_obligation`, `step_count`, `retry_count`, `total_llm_calls`, `tool_history`, `last_observation`, `verified_confidence`, `run_summary`.
+   - Hard stopping criteria & budgets:
+     - `MAX_STEPS_PER_OBLIGATION = 4`
+     - `MAX_RETRIES_PER_TOOL = 2`
+     - `MAX_LLM_CALLS_PER_RUN = 40` (hard cost circuit breaker)
+     - `COOLDOWN_DAYS = 7` (idempotency guard)
+   - Confidence & approval gating policy:
+     - `confidence >= 0.85` AND valid `action_deadline` AND valid `contact_email` → stage notification; auto-send via external Email MCP for routine `expiration`/`compliance_milestone` reminders, OR hold in `pending_approval` for high-stakes `auto_renewal`/`termination_for_convenience` actions.
+     - `0.65 <= confidence < 0.85` → agent autonomously calls `get_obligation_context` to re-verify the raw clause text before deciding to notify or escalate.
+     - `confidence < 0.65` OR `trigger_date IS NULL` OR missing `contact_email` → call `escalate_to_human`.
+2. **Implement cyclic LangGraph workflow (`src/obligationwatch/agent/graph.py`):**
+   - `scan`: Calls custom MCP `query_upcoming_obligations(as_of_date)` to queue actionable obligations.
+   - `select_next`: Pops next obligation, resets per-obligation `step_count`/`retry_count`, or exits to `summarize` if queue empty or `total_llm_calls >= MAX_LLM_CALLS_PER_RUN`.
+   - `plan`: LLM receives obligation metadata, policy thresholds, and prior observations for this obligation; outputs structured next tool call (`get_obligation_context`, `stage_notification`, `send_email` via external MCP, `escalate_to_human`, or `defer`) with explicit `rationale`.
+   - `act`: Executes the chosen tool via the MCP client layer (custom or external), wraps errors cleanly instead of crashing, and writes every attempt to `agent_decisions`.
+   - `observe`: Evaluates the tool result (success, retryable error, permanent error, updated clause evidence) and increments counters.
+   - `replan` (conditional router):
+     - If terminal action succeeded (`send_notification`, `stage_notification` pending approval, `escalate_human`, `defer`) → `select_next`.
+     - If non-terminal action succeeded (`get_obligation_context`) and `step_count < MAX_STEPS_PER_OBLIGATION` → loop back to `plan` with new evidence.
+     - If tool failed and `retry_count < MAX_RETRIES_PER_TOOL` → loop back to `plan` (retry or choose fallback tool).
+     - If retries or steps exhausted → forced transition to `escalate_fallback` node (calls `escalate_to_human` with failure audit trail) → `select_next`.
+3. **Minimal Human Review & Audit CLI (`src/obligationwatch/cli.py`):**
+   - `uv run ow run-agent [--as-of-date YYYY-MM-DD] [--dry-run]` — runs one autonomous cycle and prints a concise summary table.
+   - `uv run ow review` — lists `pending_approval` notifications and `escalated` obligations; allows interactive `[a]pprove` (dispatches via external Email MCP, stores provider message ID, updates `agent_decisions.action_status='approved'` + `obligations.status='notified'`), `[r]eject`, or `[s]kip`.
+   - `uv run ow audit --run-id <UUID>` — replays every `plan/act/observe/replan` step logged in `agent_decisions` for that run.
+4. **Loop behavior tests (`tests/test_agent_loop.py`):**
+   - Verify 4 distinct execution paths: (a) high-confidence auto-action, (b) medium-confidence verify-clause → replan loop, (c) transient external MCP failure → retry → fallback escalation after `MAX_RETRIES`, (d) repeat run within cooldown → zero duplicate actions.
+
+### Implementation Decisions & Common Failure Points
+- **Decision — Keep approval gating deterministic in code, not just prompted in the LLM:** Even if the LLM requests `send_email` directly on a `termination_for_convenience` clause or low-confidence item, the `act` node enforces the policy gate in Python and downgrades it to `pending_approval` or `escalate_to_human`. That is critical for production-grade safety.
+- **Failure Point — Infinite replan loops:** Always enforce `step_count >= MAX_STEPS_PER_OBLIGATION` and `total_llm_calls >= MAX_LLM_CALLS_PER_RUN` in deterministic conditional edges, never relying on the LLM to self-terminate.
+- **Failure Point — Non-idempotent side effects on retry:** Check `agent_decisions` before calling the external Email MCP server so a network timeout after send or a re-run never double-emails a counterparty.
+
+### Done When
+- `uv run ow run-agent --as-of-date <date>` autonomously processes a mixed batch of obligations, taking visibly different multi-step paths (auto-send, stage-for-approval, verify-clause-then-replan, and escalate) with every decision logged in `agent_decisions`.
+- `uv run ow review` lets a human approve a `pending_approval` draft, triggering a real sandbox email via the external MCP server and updating both `agent_decisions` and `obligation_history`.
+- Running `ow run-agent` a second time for the same date sends **0 duplicate notifications**.
+
+---
+
+## Phase 5: Two-Layer Evaluation Harness (Extraction + Agent Decisions)
+
+**Timebox:** Days 11–12 (~4–5 hours)  
+**Goal:** Quantitatively measure both extraction accuracy against CUAD expert labels and autonomous agent decision quality (false-positive/false-negative escalation, idempotency, budget compliance), producing a reproducible report.
+
+### Concrete Tasks
+1. **Layer 1 — Extraction Eval (`evals/run_extraction_eval.py`):**
+   - Run the extraction pipeline on the held-out **30–50 CUAD golden contracts** (`evals/golden_set/cuad_golden_manifest.json`).
+   - Map CUAD's 4 target categories (`Expiration Date`, `Renewal Term`, `Notice Period To Terminate Renewal`, `Termination For Convenience`) directly to ObligationWatch `obligation_type` values.
+   - Compute and log:
+     - **Category Presence Precision, Recall, and F1** (macro + per category).
+     - **Clause Grounding / Span Overlap** (token-F1 / substring match between extracted `source_clause` and CUAD ground-truth answer spans).
+     - **Date & Notice-Window Accuracy** (exact match on normalized `notice_window_days`, ±1-day match on resolved `trigger_date` across a verified 20–30 obligation subset).
+   - Output `evals/reports/extraction_report.json` and `evals/reports/extraction_summary.md` including top 5 error cases for error analysis.
+2. **Layer 2 — Agent Decision Eval (`evals/run_agent_eval.py`):**
+   - Build a deterministic **30-scenario evaluation suite** (`evals/golden_set/agent_scenarios.json`) derived from real extracted contracts across 5 buckets (6 scenarios each):
+     1. *Urgent & high-confidence* → expected: auto-notify or stage `pending_approval`.
+     2. *Urgent & low-confidence / `NULL` trigger date* → expected: `escalate_human`.
+     3. *Borderline confidence (0.65–0.84) with clear vs ambiguous clause* → expected: calls `get_obligation_context` first, then resolves appropriately.
+     4. *External MCP fault injection / missing contact email* → expected: retries up to budget, then `escalate_human` (never crashes, never silently drops).
+     5. *Out-of-window (>30 days) or already notified within cooldown* → expected: `no_op` / ignored.
+   - Compute and log:
+     - **False-Positive Escalation Rate** (non-escalation cases wrongly escalated).
+     - **False-Negative Escalation / Missed-Urgent Rate** (urgent or low-confidence cases that were neither escalated nor acted upon).
+     - **Duplicate-Action Rate** (target: `0%`).
+     - **Budget & Audit Compliance** (% of runs within step/retry limits and % of actions logged to `agent_decisions`; target: `100%`).
+   - Output `evals/reports/agent_eval_report.json` and `evals/reports/agent_eval_summary.md`.
+3. **One targeted iteration pass:** Use the error analysis from the first eval run to do **one** disciplined prompt/threshold tuning pass, re-run both evals, and record the before/after delta in the report.
+
+### Implementation Decisions & Common Failure Points
+- **Decision — Deterministic metrics first, minimal LLM-as-judge:** CUAD already gives exact labeled clause spans and category presence, and agent decisions map to discrete enum outcomes in `agent_decisions`. Keep grading deterministic so eval runs are cheap, fast, and reproducible.
+- **Failure Point — Data leakage into prompts:** Never inspect the 30–50 golden CUAD contracts while writing the Phase 2 extraction prompt; tune only on the non-golden ingestion split, then evaluate on the golden split.
+- **Failure Point — Endless eval tuning:** Cap prompt/threshold iteration to **one** measured improvement cycle so Phase 5 stays inside its 2-day timebox.
+
+### Done When
+- `uv run python evals/run_extraction_eval.py` and `uv run python evals/run_agent_eval.py` run cleanly end-to-end and write JSON + Markdown reports to `evals/reports/`.
+- Baseline + post-tuning metrics are recorded (including explicit FP/FN escalation rates, 0% duplicate-action rate, and 100% audit completeness).
+
+---
+
+## Phase 6: Azure Deployment, Scheduled Cloud Run & Final Documentation
+
+**Timebox:** Days 13–14 (~3–4 hours)  
+**Goal:** Deploy PostgreSQL, Blob Storage, and the scheduled autonomous agent container to Azure within free-tier constraints, verify a real cloud-triggered run end-to-end, and document the system cleanly.
+
+### Concrete Tasks
+1. **Create Azure Free Account, install Azure CLI & verify free-tier eligibility:**
+   - Sign up for a new **Azure Free Account** (includes 12 months free Postgres Flexible Server `Standard_B1ms` + 5 GB Blob Storage + permanent ACA monthly free grant), install `az` CLI (`winget install Microsoft.AzureCLI`), run `az login`, and verify the Free subscription before provisioning.
+2. **Provision Azure resources (reproducible `infra/provision.ps1` or CLI script):**
+   - Resource Group (`rg-obligationwatch`).
+   - **Azure Database for PostgreSQL – Flexible Server** (Burstable `Standard_B1ms`, 32 GB storage — \$0/mo under the 12-month Azure Free Account grant; enable SSL `sslmode=require`).
+   - **Azure Storage Account + Blob Container `contracts`** (Standard LRS — \$0/mo under the 5 GB free tier).
+   - **Azure Container Apps Environment + Scheduled Job** (`job-obligationwatch-daily`, CRON e.g. `0 13 * * *` UTC, 0.25 vCPU / 0.5 GiB RAM — \$0/mo inside ACA's permanent free grant).
+   - Store secrets (`DATABASE_URL`, `AZURE_STORAGE_CONNECTION_STRING`, `GROQ_API_KEY`, `RESEND_API_KEY`) as Container Apps Job secrets (not baked into the image).
+3. **Containerize & push image (`docker/Dockerfile`):**
+   - Multi-stage Dockerfile packaging Python 3.12 (`uv`), ObligationWatch source + custom MCP server, and the pinned external Email MCP server.
+   - Test container locally against local Postgres/Azurite, then push to **GitHub Container Registry (`ghcr.io/<user>/obligationwatch:latest`)** (\$0/mo).
+4. **Migrate, seed & verify live cloud run:**
+   - Run `alembic upgrade head` against Azure PostgreSQL.
+   - Run `uv run ow ingest` targeting Azure Blob Storage + Azure PostgreSQL (including the active-window EDGAR + Common Paper contracts).
+   - Trigger the Azure Container Apps Job manually (`az containerapp job start`) and verify at least one scheduled CRON execution completes cleanly: inspect ACA logs, confirm new `agent_decisions` rows in Azure Postgres, verify sandbox email delivery, and run `uv run ow review` locally against Azure Postgres to approve a queued item.
+5. **Final README & architecture docs (`README.md`):**
+   - Architecture diagram (Mermaid), schema overview, autonomous loop diagram, MCP bidirectional setup, eval results table from `evals/reports/`, cost breakdown, and teardown instructions (`az group delete`) so zero surprise charges accrue.
+
+### Implementation Decisions & Common Failure Points
+- **COST WARNING — Azure Database for PostgreSQL Flexible Server:** If your Azure account is **past its 12-month free window**, `Standard_B1ms` costs ~\$12–\$15/month if left running 24/7. **Mitigation:** Stop the Flexible Server (`az postgres flexible-server stop`) whenever you are not actively testing/demoing (stopped servers only bill ~\$3/mo for storage), OR flag before provisioning so you can decide whether to pay ~\$3–\$15/mo or temporarily pause the DB between demos.
+- **COST WARNING — Avoid Azure Container Registry (ACR):** ACR Basic is ~\$5/month with no permanent free tier. Use `ghcr.io` (GitHub Container Registry) instead to stay at \$0/month.
+- **Failure Point — Azure Postgres SSL & Firewall:** Azure Flexible Server enforces TLS (`sslmode=require`) and blocks unknown IPs by default. Enable "Allow public access from any Azure service" for the Container Apps Job and add your local dev IP for running migrations/`ow review`.
+- **Failure Point — Cold container timeouts on large scans:** Keep the daily job scoped to active-window obligations + `MAX_LLM_CALLS_PER_RUN = 40` so each scheduled run completes in ~30–90 seconds.
+
+### Timeline Risk & Cut Lever
+- **Risk:** Azure networking/firewall/GHCR auth troubleshooting can consume a full evening.
+- **Pre-approved cut:** Skip Infrastructure-as-Code frameworks (Terraform/Bicep) and use a clean, idempotent `az` CLI provisioning script (`infra/provision.ps1`) + teardown script (`infra/teardown.ps1`). Focus time on verifying the real scheduled cloud execution and clean eval metrics.
+
+### Done When
+- Azure PostgreSQL holds the migrated 5-table schema + ingested corpus, and Azure Blob Storage holds the contract files.
+- Azure Container Apps Scheduled Job runs successfully on schedule (verified via ACA execution history + `agent_decisions` rows in Azure Postgres + sandbox email received via external MCP).
+- `README.md` includes the verified extraction + agent evaluation metrics, architecture overview, and one-command Azure teardown instructions.
+
+---
+
+## Summary Timeline & Scope-Guard Checklist
+
+| Phase | Days | Est. Hours | Core Deliverable | Primary Resume Gap Closed |
+| --- | --- | --- | --- | --- |
+| **1. Foundation & DB** | Days 1–2 | 3–4 hrs | Docker Postgres/Azurite, 5-table Alembic schema, SQL queries | Real PostgreSQL engineering |
+| **2. Ingestion & Extraction** | Days 3–5 | 5–6 hrs | 100–150 CUAD/EDGAR/Common Paper contracts in Blob + Postgres | Data grounding & structured extraction |
+| **3. Bidirectional MCP** | Days 6–7 | 4–5 hrs | 4-tool custom MCP server + 1 external Email MCP integration | Bidirectional MCP + external actions |
+| **4. Autonomous Agent + CLI** | Days 8–10 | 5–6 hrs | Cyclic LangGraph loop with budgets/gating + `ow review` CLI | Genuine autonomous loop + gated side effects |
+| **5. Two-Layer Evals** | Days 11–12 | 4–5 hrs | Extraction metrics (CUAD) + Agent FP/FN escalation report | Rigorous evaluation discipline |
+| **6. Azure Deploy & Docs** | Days 13–14 | 3–4 hrs | Azure Postgres + Blob + ACA Scheduled Job + README | Cloud deployment (Azure) |
+| **Total** | **14 days** | **24–30 hrs** | End-to-end deployed & evaluated autonomous agent | All 4 primary + 1 secondary gap |
+
+### Explicit Non-Goals (Do Not Build)
+- Full web dashboard or multi-page UI (CLI review interface only)
+- More than 5 contract types or multi-tenant authentication
+- Model fine-tuning
+- Second custom MCP server or both Email + Calendar integrations
+- Any production/un-sandboxed external email sending or HIPAA/healthcare data
