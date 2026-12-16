@@ -16,15 +16,20 @@ CREATE TABLE IF NOT EXISTS contracts (
     id              SERIAL PRIMARY KEY,
     title           VARCHAR(500) NOT NULL,
     contract_type   VARCHAR(50)  NOT NULL
-        CHECK (contract_type IN ('nda', 'msa', 'lease', 'license', 'supply')),
+        CHECK (contract_type IN (
+            'license', 'supply', 'service', 'distributor', 'strategic_alliance',
+            'nda', 'lease'
+        )),
     source_dataset  VARCHAR(50)  NOT NULL
         CHECK (source_dataset IN ('cuad', 'edgar', 'common_paper')),
     source_ref      VARCHAR(500),
     blob_uri        VARCHAR(1000),
     counterparty_id INTEGER      NOT NULL
         REFERENCES parties(id) ON DELETE RESTRICT,
+    agreement_date  DATE,
     effective_date  DATE,
     expiration_date DATE,
+    governing_law   VARCHAR(150),
     raw_text_hash   VARCHAR(64)  NOT NULL UNIQUE,
     status          VARCHAR(30)  NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'expired', 'terminated')),
@@ -56,6 +61,7 @@ CREATE TABLE IF NOT EXISTS obligations (
     action_deadline       DATE GENERATED ALWAYS AS (
         trigger_date - COALESCE(notice_window_days, 0)
     ) STORED,
+    renewal_term          VARCHAR(100),
     extraction_confidence NUMERIC(4, 3) NOT NULL
         CHECK (extraction_confidence >= 0.0 AND extraction_confidence <= 1.0),
     status                VARCHAR(30)   NOT NULL DEFAULT 'active'
