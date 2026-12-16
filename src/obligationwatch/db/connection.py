@@ -4,7 +4,7 @@ from pathlib import Path
 
 from azure.storage.blob import BlobServiceClient
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 from obligationwatch.config import Settings, load_settings
 
@@ -18,7 +18,7 @@ class DatabaseConnection:
             database_url = settings.get_database_url()
         self.database_url = database_url
 
-    def connect(self) -> psycopg.Connection:
+    def connect(self) -> psycopg.Connection[DictRow]:
         """Open and return a new PostgreSQL connection with dict-style rows."""
         return psycopg.connect(self.database_url, row_factory=dict_row)
 
@@ -28,6 +28,7 @@ class DatabaseConnection:
             with conn.cursor() as cur:
                 cur.execute("SELECT version() AS version")
                 row = cur.fetchone()
+                assert row is not None
                 return str(row["version"])
 
     def init_db(self, schema_path: Path | None = None) -> None:

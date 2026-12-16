@@ -9,6 +9,7 @@ from obligationwatch.db.models import (
     Party,
     UpcomingObligation,
 )
+from obligationwatch.db.repository import ObligationRepository
 
 __all__ = [
     "AgentDecision",
@@ -16,6 +17,7 @@ __all__ = [
     "DatabaseConnection",
     "Obligation",
     "ObligationHistory",
+    "ObligationRepository",
     "Party",
     "UpcomingObligation",
 ]
