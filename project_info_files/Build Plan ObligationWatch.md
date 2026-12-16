@@ -1,10 +1,14 @@
 # ObligationWatch — Phase-by-Phase Build Plan
 
 **Target timeline:** ≤2 weeks part-time (~24–30 hours total, ~2 hrs/day)  
-**Budget constraint:** \$0/mo target — new Azure Free Account (12-month free Postgres `B1ms` + Blob Storage + ACA free grant) + Groq free-tier inference + Resend free tier  
-**Environment baseline:** Windows, Python 3.12 (`uv` + `pyproject.toml` already initialized), Docker installed locally (`az` CLI & new Azure Free Account to be set up in Phase 6)
+**Budget constraint:** \$0/mo target — Azure Free Trial (\$200 credit + free-tier Postgres `B1ms`, Blob Storage, ACA free grant) + Groq free-tier inference + Resend free tier  
+**Environment baseline:** Windows, Python 3.12 (`uv` + `pyproject.toml`), Docker installed locally; Azure PostgreSQL Flexible Server + Azure Blob Storage (`contracts` container) already provisioned  
+**Coding style:** Clean intermediate-level OOP Python + Pydantic models + explicit `psycopg` SQL (no SQLAlchemy ORM or Alembic boilerplate), built file-by-file
 
 ---
+
+**DATASET_GITHUB:** https://github.com/The-Atticus-Project/cuad
+
 
 ## 0. Architecture & Key Upfront Decisions
 
@@ -13,8 +17,8 @@ Every component in this plan exists to directly close one of the four primary po
 | Decision | Recommended Choice | Defensible Rationale |
 | --- | --- | --- |
 | **Package & Env Manager** | `uv` + `pyproject.toml` (Python 3.12) | Already initialized in the repo; fast deterministic lockfiles (`uv.lock`) and trivial Docker builds via `ghcr.io/astral-sh/uv`. |
-| **Local Cloud Parity** | Docker Compose (`postgres:16` + `azurite`) | Lets Phases 1–5 run 100% locally against real PostgreSQL and the real `azure-storage-blob` SDK (via Azurite) with zero cloud cost or latency. Phase 6 is a config swap, not a rewrite. |
-| **Database Layer** | `psycopg` (v3) + SQLAlchemy Core/ORM + Alembic | Gives full control over real PostgreSQL features (generated columns, partial indexes, `CHECK` constraints, `JSONB`, advisory/idempotency queries) with versioned migrations instead of ad-hoc scripts. |
+| **Cloud DB/Storage + Local Backup** | **Azure Postgres Flexible Server + Azure Blob Storage** active from Phase 1; Docker Compose (`postgres:16` + `azurite`) as optional local fallback | Real cloud infrastructure is verified from Day 1, while `docker-compose.yml` guarantees free offline development and reliable future interview demos after the 30-day Azure trial expires. |
+| **Database Layer** | **`psycopg` (v3) + `schema.sql` + Pydantic models** *(no SQLAlchemy ORM, no Alembic)* | Direct, transparent PostgreSQL engineering: real SQL DDL (`CREATE TABLE IF NOT EXISTS`, generated stored columns, partial indexes, `CHECK` constraints, `JSONB`) and parameterized SQL queries returning clean Pydantic models. Avoids unnecessary ORM/migration boilerplate for a 5-table system while remaining easy to read and explain in interviews. |
 | **Extraction & Agent LLM** | **Groq free-tier API** (`openai/gpt-oss-20b` for bulk extraction; `openai/gpt-oss-120b` for agent planning/replanning) | \$0 inference via Groq's OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`). Uses the lighter 20B model for high-volume extraction and reserves 120B for smaller-volume autonomous planning/replanning, with polite backoff/checkpointing for free-tier RPM/TPM limits. |
 | **Agent Orchestration** | LangGraph (`StateGraph`) | Explicitly models cyclic `plan → act → observe → replan` transitions, conditional routing, retry budgets, and stopping criteria as first-class graph edges rather than a linear chain. |
 | **External MCP Target** | **Email via Resend MCP** (`onboarding@resend.dev` → personal inbox) | Pick **one** external integration per scope constraints. Uses a single static `RESEND_API_KEY` (same 30-second setup as Groq; zero OAuth tokens, zero custom domain needed, 3,000 free emails/mo) for clean inbox demos and headless Azure cron reliability. |
@@ -25,10 +29,9 @@ Every component in this plan exists to directly close one of the four primary po
 
 ```text
 ObligationWatch/
-├── alembic/                     # Versioned PostgreSQL migrations
 ├── data/                        # Gitignored local cache of CUAD/EDGAR/Common Paper files
 ├── docker/
-│   ├── docker-compose.yml       # Local Postgres 16 + Azurite blob emulator
+│   ├── docker-compose.yml       # Optional local fallback: Postgres 16 + Azurite blob emulator
 │   └── Dockerfile               # Container image for ACA Scheduled Job
 ├── evals/
 │   ├── golden_set/              # CUAD-derived extraction ground truth + 30 agent scenarios
@@ -37,15 +40,18 @@ ObligationWatch/
 │   └── reports/                 # Committed JSON + Markdown eval results
 ├── src/obligationwatch/
 │   ├── config.py                # Pydantic settings (DB, Blob, LLM, budgets, MCP)
-│   ├── db/                      # Models, SQL queries, repository layer
+│   ├── db/
+│   │   ├── connection.py        # psycopg connection manager + schema initializer + health check
+│   │   ├── schema.sql           # Plain PostgreSQL DDL for all 5 tables, constraints & indexes
+│   │   ├── models.py            # Clean Pydantic data models matching the 5 tables
+│   │   └── repository.py        # OOP ObligationRepository with parameterized SQL queries
 │   ├── ingestion/               # CUAD/EDGAR loaders, Blob uploader, clause extractor
 │   ├── mcp_server/              # Custom MCP server (4 tools)
 │   ├── mcp_clients/             # MCP stdio client wrappers (custom + external Email MCP)
 │   ├── agent/                   # LangGraph state, nodes, policy/thresholds, runner
 │   └── cli.py                   # `ow` CLI (ingest, run-agent, review, audit)
 ├── tests/                       # Unit + integration tests (DB constraints, MCP, loop)
-├── pyproject.toml
-└── alembic.ini
+└── pyproject.toml
 ```
 
 ### Target PostgreSQL Schema (Strictly 5 Tables)
@@ -63,30 +69,33 @@ ObligationWatch/
 
 ---
 
-## Phase 1: Repository Foundation, PostgreSQL Schema & Local Infra
+## Phase 1: Repository Foundation, PostgreSQL Schema & Cloud DB Setup
 
 **Timebox:** Days 1–2 (~3–4 hours)  
-**Goal:** Stand up a reproducible local Postgres 16 + Azurite environment, apply the 5-table relational schema via Alembic, and verify core SQL queries and constraints before writing any LLM code.
+**Goal:** Verify live Azure PostgreSQL + Azure Blob Storage connectivity (with Docker Compose as a local fallback), apply the 5-table relational schema via `schema.sql`, and verify core `psycopg` SQL queries and constraints before writing any LLM code.
 
 ### Concrete Tasks
-1. **Configure Python project & hygiene:** Update `pyproject.toml` with core dependencies (`psycopg[binary]`, `sqlalchemy`, `alembic`, `pydantic-settings`, `typer`, `rich`, `pytest`), update `.gitignore` (`.env`, `data/`, `.venv/`, `__pycache__/`), and add `.env.example`.
-2. **Local Docker infrastructure:** Create `docker/docker-compose.yml` running `postgres:16-alpine` (with healthcheck and named volume) and `mcr.microsoft.com/azure-storage/azurite` (Blob service on port 10000).
-3. **Schema & migrations:** Define the 5 tables in `src/obligationwatch/db/models.py`, initialize Alembic, and create the initial migration including `CHECK` constraints, `UNIQUE` constraints, the `action_deadline` generated stored column, and partial indexes.
-4. **Repository SQL queries:** Implement typed data-access queries in `src/obligationwatch/db/queries.py` that directly drive agent logic:
+1. **Configure Python project & hygiene:** Update `pyproject.toml` with lean Phase 1 dependencies (`psycopg[binary]`, `azure-storage-blob`, `pydantic-settings`, `python-dotenv`, `typer`, `rich`, `pytest` — no SQLAlchemy/Alembic), update `.gitignore` (`.env`, `data/`, `.venv/`, `__pycache__/`), and add `src/obligationwatch/config.py` + optional local fallback `docker/docker-compose.yml`.
+2. **Connection & health check (`src/obligationwatch/db/connection.py`):** Implement a clean OOP `DatabaseConnection` class using `psycopg` (v3) with `dict_row` rows, a `check_connection()` method, a Blob Storage container check, and `init_db()` to apply `schema.sql` idempotently.
+3. **Plain PostgreSQL schema (`src/obligationwatch/db/schema.sql`):** Define all 5 tables (`parties`, `contracts`, `obligations`, `obligation_history`, `agent_decisions`) using `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, including `CHECK` constraints, `UNIQUE` constraints, the `action_deadline` generated stored column, and partial/composite indexes.
+4. **Pydantic data models (`src/obligationwatch/db/models.py`):** Define clean, typed Pydantic `BaseModel` classes (`Party`, `Contract`, `Obligation`, `ObligationHistory`, `AgentDecision`) used across the repository, ingestion, MCP server, and agent.
+5. **Repository SQL queries (`src/obligationwatch/db/repository.py`):** Implement an OOP `ObligationRepository` class with parameterized `psycopg` SQL queries:
+   - `get_or_create_party(...)`, `create_contract(...)` (idempotent via `raw_text_hash`), `create_obligation(...)` (writes initial `obligation_history` row).
    - `get_upcoming_obligations(as_of_date, horizon_days, cooldown_days)` — joins `obligations`, `contracts`, `parties`, filters by `action_deadline <= as_of_date + horizon_days` (plus active obligations with `trigger_date IS NULL` that need human verification), and excludes obligations notified/escalated within `cooldown_days`.
    - `record_status_transition(...)` — atomically updates `obligations.status` and inserts into `obligation_history`.
    - `log_agent_decision(...)` and `get_run_audit_trail(run_id)`.
-5. **Seed & verify:** Write a pytest integration suite (`tests/test_db_schema.py`) testing FK integrity, generated `action_deadline` arithmetic (including `NULL` `notice_window_days` and `NULL` `trigger_date`), `CHECK` constraint rejections, idempotent contract hashing, and cooldown filtering.
+6. **Verify with tests (`tests/test_db_schema.py`):** Write a pytest integration suite (using rolled-back transactions / savepoints so Azure Postgres stays spotless) testing FK integrity, generated `action_deadline` arithmetic (including `NULL` `notice_window_days` and `NULL` `trigger_date`), `CHECK` constraint rejections, idempotent contract hashing, and cooldown filtering.
 
 ### Implementation Decisions & Common Failure Points
+- **Decision — Plain `psycopg` + `schema.sql` + Pydantic over SQLAlchemy/Alembic:** For a 5-table project built in ≤2 weeks, explicit SQL + Pydantic avoids ORM/migration boilerplate, keeps every SQL query readable and interview-defensible, and stays close to Python/Pydantic fundamentals. *(In a multi-engineer production app with live schema evolution, Alembic migrations would be added on top.)*
 - **Decision — Keep `parties` normalized instead of denormalized strings on `contracts`:** Normalizing party names (`LOWER(TRIM(...))`) makes counterparty-level queries genuine relational engineering and lets you attach a test `contact_email` per counterparty cleanly.
 - **Failure Point — Generated column immutability:** In Postgres, `trigger_date - COALESCE(notice_window_days, 0)` is immutable (valid for `GENERATED ALWAYS ... STORED`), whereas `trigger_date - INTERVAL '1 day' * notice_window_days` can fail immutability checks or return `TIMESTAMP`. Always use `DATE - INTEGER`.
-- **Failure Point — Drift between local and cloud schemas:** Never create tables via `Base.metadata.create_all()` in production; run `alembic upgrade head` from Day 1 so Phase 6 Azure DB setup is a single command.
+- **Failure Point — Schema drift between Azure and local Docker:** Always initialize tables through `init_db()` running the single source-of-truth `schema.sql` (using `IF NOT EXISTS`) so Azure PostgreSQL and local Docker PostgreSQL stay identical.
 
 ### Done When
-- `docker compose -f docker/docker-compose.yml up -d` starts healthy Postgres + Azurite.
-- `uv run alembic upgrade head` cleanly applies all 5 tables and indexes to an empty database.
-- `uv run pytest tests/test_db_schema.py` passes 100%, verifying `action_deadline` computation, FK/CHECK enforcement, and cooldown-aware upcoming-obligation SQL queries.
+- Live connection check confirms Azure PostgreSQL 16 and Azure Blob Storage (`contracts` container) are reachable from `.env`.
+- Running `init_db()` cleanly applies all 5 tables, constraints, and indexes from `schema.sql` (and re-running it is a clean no-op).
+- `uv run pytest tests/test_db_schema.py` passes 100%, verifying `action_deadline` computation, FK/CHECK enforcement, and cooldown-aware upcoming-obligation SQL queries with zero leftover test rows in Azure.
 
 ---
 
@@ -101,7 +110,7 @@ ObligationWatch/
    - Reserve **30–50 stratified CUAD contracts** as the golden evaluation split (`evals/golden_set/cuad_golden_manifest.json`) — keep this manifest fixed before tuning extraction prompts to avoid overfitting.
    - Fetch **20–25 recent SEC EDGAR Exhibit 10 filings (2024–2026)** via the SEC EDGAR submissions API (with compliant `User-Agent` header) + **5–10 Common Paper templates** populated with live 2026–2027 dates so the live scheduled Azure agent has real active-window obligations without mutating CUAD ground truth.
 2. **Blob Storage uploader (`src/obligationwatch/ingestion/blob_store.py`):**
-   - Use `azure-storage-blob` SDK to upload raw contract files to container `contracts/` (targeting Azurite locally, Azure Blob Storage in Phase 6) and store `blob_uri` + SHA-256 `raw_text_hash` in `contracts`.
+   - Use `azure-storage-blob` SDK to upload raw contract files to container `contracts/` (targeting Azure Blob Storage directly, or Azurite when using local Docker fallback) and store `blob_uri` + SHA-256 `raw_text_hash` in `contracts`.
 3. **Cost-controlled two-stage extractor (`src/obligationwatch/ingestion/extractor.py`):**
    - **Stage A (Deterministic section slicer):** Extract preamble/first ~2,500 chars (parties, title, effective date) + windowed snippets (±800 chars) around keyword hits (`term`, `expire`, `expiration`, `renew`, `auto-renew`, `notice`, `terminate`, `termination`, `convenience`, `days prior`, `anniversary`). Fall back to chunking if a contract is short (<12k chars).
    - **Stage B (Structured LLM extraction):** Call LLM with a strict Pydantic schema (`ExtractedContractObligations`) returning `counterparty_name`, `effective_date`, `expiration_date`, and a list of obligations (`obligation_type`, `summary`, `source_clause`, `trigger_date`, `notice_window_days`, `extraction_confidence`, `date_reasoning`).
@@ -118,7 +127,7 @@ ObligationWatch/
 - **Pre-approved cut:** If EDGAR ingestion slips past 2 hours, cap EDGAR at 15 hand-picked Exhibit 10 URLs (hardcoded manifest of recent 2024–2026 filings) instead of building a general EDGAR crawler.
 
 ### Done When
-- 100–150 contracts (CUAD + EDGAR + Common Paper) are stored in Azurite Blob Storage and indexed in Postgres (`contracts`, `parties`, `obligations`, `obligation_history`).
+- 100–150 contracts (CUAD + EDGAR + Common Paper) are stored in Azure Blob Storage and indexed in Azure Postgres (`contracts`, `parties`, `obligations`, `obligation_history`).
 - Re-running `uv run ow ingest` is a clean no-op (idempotent on `raw_text_hash`).
 - Spot-check of 10 extracted contracts confirms valid verbatim `source_clause` quotes, sensible `extraction_confidence` calibration, and reliable structured output from Groq `openai/gpt-oss-20b` at \$0 spend.
 
@@ -253,28 +262,25 @@ ObligationWatch/
 **Goal:** Deploy PostgreSQL, Blob Storage, and the scheduled autonomous agent container to Azure within free-tier constraints, verify a real cloud-triggered run end-to-end, and document the system cleanly.
 
 ### Concrete Tasks
-1. **Create Azure Free Account, install Azure CLI & verify free-tier eligibility:**
-   - Sign up for a new **Azure Free Account** (includes 12 months free Postgres Flexible Server `Standard_B1ms` + 5 GB Blob Storage + permanent ACA monthly free grant), install `az` CLI (`winget install Microsoft.AzureCLI`), run `az login`, and verify the Free subscription before provisioning.
-2. **Provision Azure resources (reproducible `infra/provision.ps1` or CLI script):**
-   - Resource Group (`rg-obligationwatch`).
-   - **Azure Database for PostgreSQL – Flexible Server** (Burstable `Standard_B1ms`, 32 GB storage — \$0/mo under the 12-month Azure Free Account grant; enable SSL `sslmode=require`).
-   - **Azure Storage Account + Blob Container `contracts`** (Standard LRS — \$0/mo under the 5 GB free tier).
-   - **Azure Container Apps Environment + Scheduled Job** (`job-obligationwatch-daily`, CRON e.g. `0 13 * * *` UTC, 0.25 vCPU / 0.5 GiB RAM — \$0/mo inside ACA's permanent free grant).
-   - Store secrets (`DATABASE_URL`, `AZURE_STORAGE_CONNECTION_STRING`, `GROQ_API_KEY`, `RESEND_API_KEY`) as Container Apps Job secrets (not baked into the image).
-3. **Containerize & push image (`docker/Dockerfile`):**
+1. **Install Azure CLI & verify subscription:**
+   - Install `az` CLI (`winget install Microsoft.AzureCLI`), run `az login`, and confirm the existing Resource Group, PostgreSQL Flexible Server (`Standard_B1ms`), and Storage Account (`contracts` container) set up in Phase 1.
+2. **Containerize & push image (`docker/Dockerfile`):**
    - Multi-stage Dockerfile packaging Python 3.12 (`uv`), ObligationWatch source + custom MCP server, and the pinned external Email MCP server.
-   - Test container locally against local Postgres/Azurite, then push to **GitHub Container Registry (`ghcr.io/<user>/obligationwatch:latest`)** (\$0/mo).
-4. **Migrate, seed & verify live cloud run:**
-   - Run `alembic upgrade head` against Azure PostgreSQL.
-   - Run `uv run ow ingest` targeting Azure Blob Storage + Azure PostgreSQL (including the active-window EDGAR + Common Paper contracts).
-   - Trigger the Azure Container Apps Job manually (`az containerapp job start`) and verify at least one scheduled CRON execution completes cleanly: inspect ACA logs, confirm new `agent_decisions` rows in Azure Postgres, verify sandbox email delivery, and run `uv run ow review` locally against Azure Postgres to approve a queued item.
+   - Test container locally against Docker Postgres/Azurite (or Azure), then push to **GitHub Container Registry (`ghcr.io/<user>/obligationwatch:latest`)** (\$0/mo).
+3. **Provision Azure Container Apps Scheduled Job (reproducible `infra/provision.ps1` + `infra/teardown.ps1`):**
+   - Create **Azure Container Apps Environment + Scheduled Job** (`job-obligationwatch-daily`, CRON e.g. `0 13 * * *` UTC, 0.25 vCPU / 0.5 GiB RAM — \$0/mo inside ACA's permanent free grant) in the same allowed region as Postgres and Blob Storage.
+   - Store secrets (`DATABASE_URL`, `AZURE_STORAGE_CONNECTION_STRING`, `GROQ_API_KEY`, `RESEND_API_KEY`) as Container Apps Job secrets (not baked into the image).
+4. **Verify live cloud scheduled run & capture interview proof:**
+   - Confirm `schema.sql` (`init_db()`) and the ingested corpus (including active-window EDGAR + Common Paper contracts) are live in Azure PostgreSQL and Azure Blob Storage.
+   - Trigger the Azure Container Apps Job manually (`az containerapp job start`) and verify at least one scheduled CRON execution completes cleanly: inspect ACA logs, confirm new `agent_decisions` rows in Azure Postgres, verify inbox email delivery, and run `uv run ow review` locally against Azure Postgres to approve a queued item.
+   - Capture screenshots + a short demo recording of Azure Portal logs, Postgres audit trail, and inbox alert so you have permanent portfolio/interview proof even after the 30-day Azure Free Trial expires.
 5. **Final README & architecture docs (`README.md`):**
-   - Architecture diagram (Mermaid), schema overview, autonomous loop diagram, MCP bidirectional setup, eval results table from `evals/reports/`, cost breakdown, and teardown instructions (`az group delete`) so zero surprise charges accrue.
+   - Architecture diagram (Mermaid), schema overview, autonomous loop diagram, MCP bidirectional setup, eval results table from `evals/reports/`, 30-second local Docker demo instructions for future interviews, cost breakdown, and teardown instructions (`az group delete`).
 
 ### Implementation Decisions & Common Failure Points
-- **COST WARNING — Azure Database for PostgreSQL Flexible Server:** If your Azure account is **past its 12-month free window**, `Standard_B1ms` costs ~\$12–\$15/month if left running 24/7. **Mitigation:** Stop the Flexible Server (`az postgres flexible-server stop`) whenever you are not actively testing/demoing (stopped servers only bill ~\$3/mo for storage), OR flag before provisioning so you can decide whether to pay ~\$3–\$15/mo or temporarily pause the DB between demos.
+- **COST WARNING — Azure Free Trial & Postgres Flexible Server:** Stay on the Free Trial (never click Upgrade to Pay-As-You-Go) so the hard spending limit stays ON. If you ever run on Pay-As-You-Go later, stop the Flexible Server (`az postgres flexible-server stop`) outside demo hours or delete the Resource Group.
 - **COST WARNING — Avoid Azure Container Registry (ACR):** ACR Basic is ~\$5/month with no permanent free tier. Use `ghcr.io` (GitHub Container Registry) instead to stay at \$0/month.
-- **Failure Point — Azure Postgres SSL & Firewall:** Azure Flexible Server enforces TLS (`sslmode=require`) and blocks unknown IPs by default. Enable "Allow public access from any Azure service" for the Container Apps Job and add your local dev IP for running migrations/`ow review`.
+- **Failure Point — Azure Postgres SSL & Firewall:** Azure Flexible Server enforces TLS (`sslmode=require`) and blocks unknown IPs by default. Keep "Allow public access from any Azure service" enabled for the Container Apps Job and allow your local dev IP for running `init_db()` / `ow review`.
 - **Failure Point — Cold container timeouts on large scans:** Keep the daily job scoped to active-window obligations + `MAX_LLM_CALLS_PER_RUN = 40` so each scheduled run completes in ~30–90 seconds.
 
 ### Timeline Risk & Cut Lever
@@ -282,9 +288,9 @@ ObligationWatch/
 - **Pre-approved cut:** Skip Infrastructure-as-Code frameworks (Terraform/Bicep) and use a clean, idempotent `az` CLI provisioning script (`infra/provision.ps1`) + teardown script (`infra/teardown.ps1`). Focus time on verifying the real scheduled cloud execution and clean eval metrics.
 
 ### Done When
-- Azure PostgreSQL holds the migrated 5-table schema + ingested corpus, and Azure Blob Storage holds the contract files.
-- Azure Container Apps Scheduled Job runs successfully on schedule (verified via ACA execution history + `agent_decisions` rows in Azure Postgres + sandbox email received via external MCP).
-- `README.md` includes the verified extraction + agent evaluation metrics, architecture overview, and one-command Azure teardown instructions.
+- Azure PostgreSQL holds the 5-table `schema.sql` schema + ingested corpus, and Azure Blob Storage holds the contract files.
+- Azure Container Apps Scheduled Job runs successfully on schedule (verified via ACA execution history + `agent_decisions` rows in Azure Postgres + inbox email received via external MCP).
+- `README.md` includes the verified extraction + agent evaluation metrics, architecture overview, interview local-Docker demo steps, and one-command Azure teardown instructions.
 
 ---
 
@@ -292,7 +298,7 @@ ObligationWatch/
 
 | Phase | Days | Est. Hours | Core Deliverable | Primary Resume Gap Closed |
 | --- | --- | --- | --- | --- |
-| **1. Foundation & DB** | Days 1–2 | 3–4 hrs | Docker Postgres/Azurite, 5-table Alembic schema, SQL queries | Real PostgreSQL engineering |
+| **1. Foundation & DB** | Days 1–2 | 3–4 hrs | Azure Postgres + Blob verified, 5-table `schema.sql`, `psycopg` + Pydantic repo | Real PostgreSQL engineering |
 | **2. Ingestion & Extraction** | Days 3–5 | 5–6 hrs | 100–150 CUAD/EDGAR/Common Paper contracts in Blob + Postgres | Data grounding & structured extraction |
 | **3. Bidirectional MCP** | Days 6–7 | 4–5 hrs | 4-tool custom MCP server + 1 external Email MCP integration | Bidirectional MCP + external actions |
 | **4. Autonomous Agent + CLI** | Days 8–10 | 5–6 hrs | Cyclic LangGraph loop with budgets/gating + `ow review` CLI | Genuine autonomous loop + gated side effects |
