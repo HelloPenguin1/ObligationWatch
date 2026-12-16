@@ -34,17 +34,17 @@ class Settings(BaseSettings):
     notification_from_email: str = "onboarding@resend.dev"
     notification_to_email: str = ""
 
-    def get_sqlalchemy_url(self) -> str:
-        """Return DATABASE_URL using the psycopg v3 SQLAlchemy driver prefix."""
+    def get_database_url(self) -> str:
+        """Return DATABASE_URL formatted for plain psycopg (postgresql://...)."""
         url = self.database_url.strip()
         if not url:
             raise ValueError(
                 "DATABASE_URL is not set. Add it to your .env file before connecting."
             )
-        if url.startswith("postgresql://"):
-            return url.replace("postgresql://", "postgresql+psycopg://", 1)
+        if url.startswith("postgresql+psycopg://"):
+            return url.replace("postgresql+psycopg://", "postgresql://", 1)
         if url.startswith("postgres://"):
-            return url.replace("postgres://", "postgresql+psycopg://", 1)
+            return url.replace("postgres://", "postgresql://", 1)
         return url
 
 
