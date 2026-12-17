@@ -12,7 +12,7 @@
 
 ## 0. Architecture & Key Upfront Decisions
 
-Every component in this plan exists to directly close one of the four primary portfolio gaps (PostgreSQL engineering, genuine autonomous loop, external state-changing actions, bidirectional MCP) plus Azure deployment.
+Every component in this plan exists to directly close one of the four primary portfolio gaps (PostgreSQL engineering, genuine autonomous loop, external state-changing actions, MCP tool integration (external Resend Email MCP)) plus Azure deployment.
 
 | Decision | Recommended Choice | Defensible Rationale |
 | --- | --- | --- |
@@ -21,8 +21,9 @@ Every component in this plan exists to directly close one of the four primary po
 | **Database Layer** | **`psycopg` (v3) + `schema.sql` + Pydantic models** *(no SQLAlchemy ORM, no Alembic)* | Direct, transparent PostgreSQL engineering: real SQL DDL (`CREATE TABLE IF NOT EXISTS`, generated stored columns, partial indexes, `CHECK` constraints, `JSONB`) and parameterized SQL queries returning clean Pydantic models. Avoids unnecessary ORM/migration boilerplate for a 5-table system while remaining easy to read and explain in interviews. |
 | **Extraction & Agent LLM** | **Groq free-tier API** (`openai/gpt-oss-20b` for bulk extraction; `openai/gpt-oss-120b` for agent planning/replanning) | \$0 inference via Groq's OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`). Uses the lighter 20B model for high-volume extraction and reserves 120B for smaller-volume autonomous planning/replanning, with polite backoff/checkpointing for free-tier RPM/TPM limits. |
 | **Agent Orchestration** | LangGraph (`StateGraph`) | Explicitly models cyclic `plan → act → observe → replan` transitions, conditional routing, retry budgets, and stopping criteria as first-class graph edges rather than a linear chain. |
-| **External MCP Target** | **Email via Resend MCP** (`onboarding@resend.dev` → personal inbox) | Pick **one** external integration per scope constraints. Uses a single static `RESEND_API_KEY` (same 30-second setup as Groq; zero OAuth tokens, zero custom domain needed, 3,000 free emails/mo) for clean inbox demos and headless Azure cron reliability. |
-| **Azure Compute** | **Azure Container Apps Job (Scheduled)** + **GHCR (`ghcr.io`)** | ACA has a **permanent** monthly free grant (180k vCPU-s/mo; a daily 2-min job uses <2%). Packaging Python + custom MCP + external MCP inside one container avoids Azure Functions subprocess/packaging quirks. Hosting the image on `ghcr.io` avoids Azure Container Registry's \$5/mo Basic tier. |
+| **Internal Agent Tools** | **Plain Python function tools** (`src/obligationwatch/tools/`) | Directly calls `ObligationRepository` + `BlobStore` in-process — avoids unnecessary `stdio`/subprocess overhead for DB/Blob access and keeps MCP strictly at external system boundaries. |
+| **External MCP Target** | **Email via Resend MCP** (`onboarding@resend.dev` → personal inbox) | Sole MCP integration for v1 (additional MCP integrations such as Calendar/GitHub/Notion or an optional external read-only MCP server are deferred until after the core system is live). Uses a single static `RESEND_API_KEY` (same 30-second setup as Groq; zero OAuth tokens, zero custom domain needed, 3,000 free emails/mo) for clean inbox demos and headless Azure cron reliability. |
+| **Azure Compute** | **Azure Container Apps Job (Scheduled)** + **GHCR (`ghcr.io`)** | ACA has a **permanent** monthly free grant (180k vCPU-s/mo; a daily 2-min job uses <2%). Packaging Python + external Resend MCP inside one container avoids Azure Functions subprocess/packaging quirks. Hosting the image on `ghcr.io` avoids Azure Container Registry's \$5/mo Basic tier. |
 | **Review Interface** | Minimal CLI (`uv run ow review`) | Zero extra hosting cost, <2 hours to build, reads/writes Postgres directly to approve queued actions (triggering external MCP send), reject drafts, and inspect `agent_decisions` audit trails. |
 
 ### Target Project Layout
@@ -46,8 +47,8 @@ ObligationWatch/
 │   │   ├── models.py            # Clean Pydantic data models matching the 5 tables
 │   │   └── repository.py        # OOP ObligationRepository with parameterized SQL queries
 │   ├── ingestion/               # CUAD/EDGAR loaders, Blob uploader, clause extractor
-│   ├── mcp_server/              # Custom MCP server (4 tools)
-│   ├── mcp_clients/             # MCP stdio client wrappers (custom + external Email MCP)
+│   ├── tools/                   # Plain Python internal agent tools (DB + Blob Storage)
+│   ├── mcp_clients/             # External MCP stdio client wrapper (Resend Email MCP)
 │   ├── agent/                   # LangGraph state, nodes, policy/thresholds, runner
 │   └── cli.py                   # `ow` CLI (ingest, run-agent, review, audit)
 ├── tests/                       # Unit + integration tests (DB constraints, MCP, loop)
@@ -78,7 +79,7 @@ ObligationWatch/
 1. **Configure Python project & hygiene:** Update `pyproject.toml` with lean Phase 1 dependencies (`psycopg[binary]`, `azure-storage-blob`, `pydantic-settings`, `python-dotenv`, `typer`, `rich`, `pytest` — no SQLAlchemy/Alembic), update `.gitignore` (`.env`, `data/`, `.venv/`, `__pycache__/`), and add `src/obligationwatch/config.py` + optional local fallback `docker/docker-compose.yml`.
 2. **Connection & health check (`src/obligationwatch/db/connection.py`):** Implement a clean OOP `DatabaseConnection` class using `psycopg` (v3) with `dict_row` rows, a `check_connection()` method, a Blob Storage container check, and `init_db()` to apply `schema.sql` idempotently.
 3. **Plain PostgreSQL schema (`src/obligationwatch/db/schema.sql`):** Define all 5 tables (`parties`, `contracts`, `obligations`, `obligation_history`, `agent_decisions`) using `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, including `CHECK` constraints, `UNIQUE` constraints, the `action_deadline` generated stored column, and partial/composite indexes.
-4. **Pydantic data models (`src/obligationwatch/db/models.py`):** Define clean, typed Pydantic `BaseModel` classes (`Party`, `Contract`, `Obligation`, `ObligationHistory`, `AgentDecision`) used across the repository, ingestion, MCP server, and agent.
+4. **Pydantic data models (`src/obligationwatch/db/models.py`):** Define clean, typed Pydantic `BaseModel` classes (`Party`, `Contract`, `Obligation`, `ObligationHistory`, `AgentDecision`) used across the repository, ingestion, internal tools, and agent.
 5. **Repository SQL queries (`src/obligationwatch/db/repository.py`):** Implement an OOP `ObligationRepository` class with parameterized `psycopg` SQL queries:
    - `get_or_create_party(...)`, `create_contract(...)` (idempotent via `raw_text_hash`), `create_obligation(...)` (writes initial `obligation_history` row).
    - `get_upcoming_obligations(as_of_date, horizon_days, cooldown_days)` — joins `obligations`, `contracts`, `parties`, filters by `action_deadline <= as_of_date + horizon_days` (plus active obligations with `trigger_date IS NULL` that need human verification), and excludes obligations notified/escalated within `cooldown_days`.
@@ -133,30 +134,29 @@ ObligationWatch/
 
 ---
 
-## Phase 3: Bidirectional MCP — Custom Server + External Integration
+## Phase 3: Internal Python Tools & External Resend MCP Integration
 
-**Timebox:** Days 6–7 (~4–5 hours)  
-**Goal:** Build and verify the custom ObligationWatch MCP server (4 tools backed by Postgres/Blob) and integrate one consumed external MCP server (Email via Resend MCP) through a clean MCP client layer.
+**Timebox:** Days 6–7 (~3–4 hours)  
+**Goal:** Build and verify the 4 plain Python internal ObligationWatch tools (backed directly by `ObligationRepository` + `BlobStore`) and integrate the external Resend Email MCP server through a clean MCP client layer.
 
 ### Concrete Tasks
-1. **Custom ObligationWatch MCP Server (`src/obligationwatch/mcp_server/server.py`):**
-   - Build with the official Python `mcp` SDK (`FastMCP`), exposing **exactly 4 tools**:
+1. **Internal ObligationWatch Python Tools (`src/obligationwatch/tools/obligations.py`):**
+   - Expose **4 clean, typed plain Python functions** backed directly by `ObligationRepository` and `BlobStore`:
      1. `query_upcoming_obligations(as_of_date: str | None, days_ahead: int = 30, status: str | None = None)` — queries Postgres for actionable obligations with contract/party metadata.
      2. `get_obligation_context(obligation_id: int)` — fetches full obligation details, `obligation_history`, recent `agent_decisions`, and the surrounding source clause window from Blob Storage (used by the agent during replanning to verify ambiguous extractions).
      3. `stage_notification(obligation_id: int, run_id: str, recipient: str, subject: str, body: str, confidence: float, rationale: str, requires_approval: bool)` — writes a `draft_notification` row to `agent_decisions` (`pending_approval` or `approved`) and updates `obligations.status` + `obligation_history`.
      4. `escalate_to_human(obligation_id: int, run_id: str, reason: str, severity: str, confidence: float)` — transitions obligation to `escalated`, records `obligation_history`, and logs `escalate_human` in `agent_decisions`.
-   - Enforce Pydantic input validation and return structured JSON strings with explicit `ok` / `error` envelopes so the agent's `observe` node can react deterministically to tool failures.
+   - Enforce Pydantic input validation and return structured `ok` / `error` envelopes so the agent's `observe` node can react deterministically to tool failures.
 2. **External MCP Server Integration (`src/obligationwatch/mcp_clients/email_mcp.py`):**
-   - Configure the external Email MCP server (e.g. `resend/mcp-send-email` over stdio, or a pinned sandboxed email MCP package) targeting a personal test email / Resend sandbox address.
-   - Implement a reusable Python async MCP client manager (`src/obligationwatch/mcp_clients/client.py`) using `mcp.client.stdio` that connects to **both** the custom ObligationWatch MCP server and the external Email MCP server via standard MCP tool discovery (`list_tools` / `call_tool`).
+   - Configure the external Resend Email MCP server (e.g. `resend/mcp-send-email` over `stdio`) targeting a personal test email / Resend sandbox address.
+   - Implement a reusable Python async MCP client wrapper (`src/obligationwatch/mcp_clients/client.py` + `email_mcp.py`) using `mcp.client.stdio` that connects **only** to the external Resend Email MCP server via standard MCP tool discovery (`list_tools` / `call_tool`). Additional MCP servers (e.g., Calendar, GitHub Issues, Notion) are intentionally deferred until later.
    - Add a `DRY_RUN_EXTERNAL_MCP=true` / mock transport toggle for automated evaluation and fault-injection testing.
 3. **Verification & inspection:**
-   - Smoke-test the custom MCP server using MCP Inspector (`npx @modelcontextprotocol/inspector`) or an automated `mcp.client.stdio` integration test (`tests/test_mcp_roundtrip.py`).
-   - Send 1 real sandbox test email via the consumed external Email MCP server and confirm the returned external provider message ID is captured cleanly.
+   - Test all 4 plain Python internal tools and MCP dry-run/fault handling in an automated integration suite (`tests/test_tools_and_mcp.py`).
+   - Send 1 real sandbox test email via the consumed external Resend Email MCP server and confirm the returned external provider message ID is captured cleanly.
 
 ### Implementation Decisions & Common Failure Points
-- **Decision — Have the agent call its own custom MCP server over MCP (plus external MCP):** Calling both servers through the same MCP client layer proves real protocol interoperability rather than just writing unused MCP boilerplate alongside direct Python function calls.
-- **Failure Point — Logging to `stdout` breaks stdio MCP transport:** Any `print()` or default `logging` call to `stdout` inside `mcp_server/server.py` corrupts JSON-RPC framing. Route all server logs strictly to `stderr`.
+- **Decision — Plain Python function tools for internal DB/Blob access, MCP strictly at external system boundaries:** Keeping the 4 Postgres/Blob tools as in-process Python functions eliminates `stdio`/subprocess overhead, duplicate DB connections, and `stdout` JSON-RPC framing issues, while using Resend Email MCP demonstrates real protocol interoperability at the external side-effect boundary.
 - **Failure Point — External MCP packaging inside Docker (Phase 6):** If the external Email MCP server runs via Node (`npx`), install Node LTS + pre-install the exact pinned npm package inside the Phase 6 Dockerfile (never rely on runtime `npx` downloads in a scheduled Azure job).
 
 ### Timeline Risk & Cut Lever
@@ -164,8 +164,8 @@ ObligationWatch/
 - **Pre-approved cut:** If a Node-based Resend MCP server hits Windows stdio issues, switch to a pure-Python external MCP server (or pin `uvx`/Python MCP email server) within the same 1-file `email_mcp.py` adapter. Never drop the external MCP requirement itself—it closes a core resume gap.
 
 ### Done When
-- Custom MCP server exposes its 4 tools and passes `tests/test_mcp_roundtrip.py` (discover tools → query obligations → get context → stage notification → escalate, verifying DB rows).
-- External Email MCP client successfully discovers and invokes the send-email tool against the sandbox/test inbox and returns a provider delivery ID.
+- All 4 plain Python internal tools and MCP dry-run/fault handling pass `tests/test_tools_and_mcp.py` (query obligations → get context → stage notification → escalate, verifying DB rows).
+- External Resend Email MCP client successfully discovers and invokes the send-email tool against the sandbox/test inbox and returns a provider delivery ID.
 
 ---
 
@@ -187,10 +187,10 @@ ObligationWatch/
      - `0.65 <= confidence < 0.85` → agent autonomously calls `get_obligation_context` to re-verify the raw clause text before deciding to notify or escalate.
      - `confidence < 0.65` OR `trigger_date IS NULL` OR missing `contact_email` → call `escalate_to_human`.
 2. **Implement cyclic LangGraph workflow (`src/obligationwatch/agent/graph.py`):**
-   - `scan`: Calls custom MCP `query_upcoming_obligations(as_of_date)` to queue actionable obligations.
+   - `scan`: Calls internal Python tool `query_upcoming_obligations(as_of_date)` to queue actionable obligations.
    - `select_next`: Pops next obligation, resets per-obligation `step_count`/`retry_count`, or exits to `summarize` if queue empty or `total_llm_calls >= MAX_LLM_CALLS_PER_RUN`.
    - `plan`: LLM receives obligation metadata, policy thresholds, and prior observations for this obligation; outputs structured next tool call (`get_obligation_context`, `stage_notification`, `send_email` via external MCP, `escalate_to_human`, or `defer`) with explicit `rationale`.
-   - `act`: Executes the chosen tool via the MCP client layer (custom or external), wraps errors cleanly instead of crashing, and writes every attempt to `agent_decisions`.
+   - `act`: Executes the chosen tool (plain Python internal tool for DB/Blob actions, or Resend MCP client for external email sends), wraps errors cleanly instead of crashing, and writes every attempt to `agent_decisions`.
    - `observe`: Evaluates the tool result (success, retryable error, permanent error, updated clause evidence) and increments counters.
    - `replan` (conditional router):
      - If terminal action succeeded (`send_notification`, `stage_notification` pending approval, `escalate_human`, `defer`) → `select_next`.
@@ -265,7 +265,7 @@ ObligationWatch/
 1. **Install Azure CLI & verify subscription:**
    - Install `az` CLI (`winget install Microsoft.AzureCLI`), run `az login`, and confirm the existing Resource Group, PostgreSQL Flexible Server (`Standard_B1ms`), and Storage Account (`contracts` container) set up in Phase 1.
 2. **Containerize & push image (`docker/Dockerfile`):**
-   - Multi-stage Dockerfile packaging Python 3.12 (`uv`), ObligationWatch source + custom MCP server, and the pinned external Email MCP server.
+   - Multi-stage Dockerfile packaging Python 3.12 (`uv`), ObligationWatch source (including internal Python tools), and the pinned external Resend Email MCP server.
    - Test container locally against Docker Postgres/Azurite (or Azure), then push to **GitHub Container Registry (`ghcr.io/<user>/obligationwatch:latest`)** (\$0/mo).
 3. **Provision Azure Container Apps Scheduled Job (reproducible `infra/provision.ps1` + `infra/teardown.ps1`):**
    - Create **Azure Container Apps Environment + Scheduled Job** (`job-obligationwatch-daily`, CRON e.g. `0 13 * * *` UTC, 0.25 vCPU / 0.5 GiB RAM — \$0/mo inside ACA's permanent free grant) in the same allowed region as Postgres and Blob Storage.
@@ -275,7 +275,7 @@ ObligationWatch/
    - Trigger the Azure Container Apps Job manually (`az containerapp job start`) and verify at least one scheduled CRON execution completes cleanly: inspect ACA logs, confirm new `agent_decisions` rows in Azure Postgres, verify inbox email delivery, and run `uv run ow review` locally against Azure Postgres to approve a queued item.
    - Capture screenshots + a short demo recording of Azure Portal logs, Postgres audit trail, and inbox alert so you have permanent portfolio/interview proof even after the 30-day Azure Free Trial expires.
 5. **Final README & architecture docs (`README.md`):**
-   - Architecture diagram (Mermaid), schema overview, autonomous loop diagram, MCP bidirectional setup, eval results table from `evals/reports/`, 30-second local Docker demo instructions for future interviews, cost breakdown, and teardown instructions (`az group delete`).
+   - Architecture diagram (Mermaid), schema overview, autonomous loop diagram, MCP integration setup (plain Python internal tools + external Resend Email MCP), eval results table from `evals/reports/`, 30-second local Docker demo instructions for future interviews, cost breakdown, and teardown instructions (`az group delete`).
 
 ### Implementation Decisions & Common Failure Points
 - **COST WARNING — Azure Free Trial & Postgres Flexible Server:** Stay on the Free Trial (never click Upgrade to Pay-As-You-Go) so the hard spending limit stays ON. If you ever run on Pay-As-You-Go later, stop the Flexible Server (`az postgres flexible-server stop`) outside demo hours or delete the Resource Group.
@@ -300,15 +300,15 @@ ObligationWatch/
 | --- | --- | --- | --- | --- |
 | **1. Foundation & DB** | Days 1–2 | 3–4 hrs | Azure Postgres + Blob verified, 5-table `schema.sql`, `psycopg` + Pydantic repo | Real PostgreSQL engineering |
 | **2. Ingestion & Extraction** | Days 3–5 | 5–6 hrs | 100–150 CUAD/EDGAR/Common Paper contracts in Blob + Postgres | Data grounding & structured extraction |
-| **3. Bidirectional MCP** | Days 6–7 | 4–5 hrs | 4-tool custom MCP server + 1 external Email MCP integration | Bidirectional MCP + external actions |
+| **3. Internal Tools & Resend MCP** | Days 6–7 | 3–4 hrs | 4 plain Python DB/Blob tools + external Resend Email MCP client | External MCP integration + external actions |
 | **4. Autonomous Agent + CLI** | Days 8–10 | 5–6 hrs | Cyclic LangGraph loop with budgets/gating + `ow review` CLI | Genuine autonomous loop + gated side effects |
 | **5. Two-Layer Evals** | Days 11–12 | 4–5 hrs | Extraction metrics (CUAD) + Agent FP/FN escalation report | Rigorous evaluation discipline |
 | **6. Azure Deploy & Docs** | Days 13–14 | 3–4 hrs | Azure Postgres + Blob + ACA Scheduled Job + README | Cloud deployment (Azure) |
-| **Total** | **14 days** | **24–30 hrs** | End-to-end deployed & evaluated autonomous agent | All 4 primary + 1 secondary gap |
+| **Total** | **14 days** | **23–29 hrs** | End-to-end deployed & evaluated autonomous agent | All 4 primary + 1 secondary gap |
 
 ### Explicit Non-Goals (Do Not Build)
 - Full web dashboard or multi-page UI (CLI review interface only)
 - More than 5 contract types or multi-tenant authentication
 - Model fine-tuning
-- Second custom MCP server or both Email + Calendar integrations
+- Custom MCP server wrapping internal SQL/DB queries or additional external MCP integrations (e.g., Calendar, GitHub Issues, Notion) — deferred until later if needed
 - Any production/un-sandboxed external email sending or HIPAA/healthcare data
